@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"syscall"
 )
@@ -64,6 +66,52 @@ func isExperimentDir(name string) bool {
 		return false
 	}
 	return true
+}
+
+func copyDir(src, dst string) error {
+	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return nil
+		}
+
+		relPath, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		targetPath := filepath.Join(dst, relPath)
+
+		if info.IsDir() {
+			return os.MkdirAll(targetPath, info.Mode())
+		} else {
+			return copyFile(path, targetPath)
+		}
+	})
+}
+
+func copyFile(srcFile, dst string) error {
+	src, err := os.Open(srcFile)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	dstFile, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer dstFile.Close()
+
+	_, err = io.Copy(dstFile, src)
+	if err != nil {
+		return err
+	}
+
+	// Preserver permissions
+	info, err := os.Stat(srcFile)
+	if err != nil {
+		return err
+	}
+	return os.Chmod(dst, info.Mode())
 }
 
 func scanForExperiments(dataPath string) ([]string, error) {
@@ -265,7 +313,7 @@ func copyExperimentLogic(dataExperiment Experiment, backupStorage BackupStorageI
 	destPath := filepath.Join(backupStorage.Path, dateIndex, subDir, dataExperiment.Name)
 
 	// 4. Perform the copy operation (omitted for brevity)
-	// This could be a recursive copy of the directory
+	// This could be a recursive copy of the directory.
 	fmt.Printf("Copying %s to %s\n", dataExperiment.Name, destPath)
 
 	// Assume copy is successful
@@ -273,53 +321,82 @@ func copyExperimentLogic(dataExperiment Experiment, backupStorage BackupStorageI
 }
 
 func copyExperimentToBackup(
-	ExperimentsWithoutBackup []Experiment,
+	experiments []Experiment,
 	storageInfo []BackupStorageInfo,
-) (
-	[]Experiment,
-	[]Experiment,
-	error,
-) {
+) ([]Experiment, []Experiment, error) {
 	var leftoverExperiments []Experiment
 	var processedExperiments []Experiment
-
-	// Use waitgroups here and semaphores to do concurrent copies
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 10) // Limit to 10 concurrent copies
 
 	// Sort storageInfo by FreeSpaceMB descending
-	// Simple bubble sort for demonstration; consider using sort.Slice for production code
-	for i := 0; i < len(storageInfo)-1; i++ {
-		for j := 0; j < len(storageInfo)-i-1; j++ {
-			if storageInfo[j].FreeSpaceMB < storageInfo[j+1].FreeSpaceMB {
-				storageInfo[j], storageInfo[j+1] = storageInfo[j+1], storageInfo[j]
-			}
-		}
-	}
+	sort.Slice(storageInfo, func(idx_left, idx_right int) bool {
+		return storageInfo[idx_left].FreeSpaceMB > storageInfo[idx_right].FreeSpaceMB
+	})
 
-	for _, exp := range ExperimentsWithoutBackup {
+	for _, exp := range experiments {
 		copied := false
+
 		for i, storage := range storageInfo {
 			if storage.FreeSpaceMB >= exp.DiskSpace {
+				wg.Add(1)
+				sem <- struct{}{} // acquire slot
 
-				// Update storage info
-				// Consider locking if doing concurrent copies
-				storageInfo[i].FreeSpaceMB -= exp.DiskSpace
-				storageInfo[i].UsedSpaceMB += exp.DiskSpace
+				go func(exp Experiment, storageIdx int) {
+					defer wg.Done()
+					defer func() { <-sem }() // release slot
 
-				// Perform copy operation (omitted for brevity)
-				// Assume copy is successful
-				fmt.Printf("Copying experiment %s to %s\n", exp.Name, storage.Path)
+					// Reduce the count now to prevent other goroutines from using the same space
+					mu.Lock()
+					storageInfo[storageIdx].FreeSpaceMB -= exp.DiskSpace
+					mu.Unlock()
+
+					// Check that the storage still has enough space
+					if storageInfo[storageIdx].FreeSpaceMB < 0 {
+						mu.Lock()
+						leftoverExperiments = append(leftoverExperiments, exp)
+						mu.Unlock()
+						return
+					}
+
+					// Determine destination path
+					dateIndex := fmt.Sprintf("%s_%s", exp.Name[0:4], exp.Name[4:6])
+					subDir := "master"
+					destPath := filepath.Join(storageInfo[storageIdx].Path, dateIndex, subDir, exp.Name)
+
+					err := copyDir(exp.Name, destPath)
+					if err != nil {
+						fmt.Printf("Error copying %s to %s: %v\n", exp.Name, destPath, err)
+						mu.Lock()
+						leftoverExperiments = append(leftoverExperiments, exp)
+						mu.Unlock()
+						return
+					}
+
+					// Successfully copied
+					mu.Lock()
+					processedExperiments = append(processedExperiments, Experiment{
+						Name:         exp.Name,
+						BackupExists: true,
+						BackupPath:   destPath,
+						DiskSpace:    exp.DiskSpace,
+					})
+					mu.Unlock()
+				}(exp, i)
 
 				copied = true
 				break
 			}
 		}
+
 		if !copied {
+			mu.Lock()
 			leftoverExperiments = append(leftoverExperiments, exp)
-		} else {
-			processedExperiments = append(processedExperiments, exp)
+			mu.Unlock()
 		}
 	}
-
+	wg.Wait()
 	return leftoverExperiments, processedExperiments, nil
 }
 
@@ -386,7 +463,6 @@ func recordProcessedExperimentsToDB(db *gorm.DB, processedExperiments []Experime
 }
 
 func main() {
-
 	// Connect to DB
 	db, err := connectDB()
 	if err != nil {
@@ -486,7 +562,6 @@ func main() {
 	}
 
 	// Record processed experiments to DB
-	// Assuming all processed experiments were backed up to the first storage path for simplicity
 	var backupPath string
 	if len(storageInfo) > 0 {
 		backupPath = storageInfo[0].Path
