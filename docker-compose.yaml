@@ -7,9 +7,9 @@ services:
     volumes:
       - data_maintenance_db:/var/lib/mysql
       - ./mysql-init.sql:/docker-entrypoint-initdb.d/mysql-init.sql:ro
+      - /data:/data
+      - /Share/experiments:/Share/experiments
     restart: unless-stopped
-    ports:
-      - "3307:3306"
     healthcheck:
       test: ["CMD", "mysqladmin", "-u", "root", "-p", "ping"]
       interval: 15s
@@ -25,14 +25,16 @@ services:
         GOPROXY: https://goproxy.io # This is required for docker/golang in CHINA
     environment:
       DB_HOST: db
-      DB_PORT: 3307
+      DB_PORT: 3306
       DB_USER: root
       DB_PASSWORD: 123456
       DB_NAME: server_data
+    volumes:
+      - /data:/data
+      - /Share/experiments:/Share/experiments
     depends_on:
       db:
         condition: service_healthy
-    restart: unless-stopped
     networks:
       - data_maintenance_network
 
