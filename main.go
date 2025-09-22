@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -44,7 +45,7 @@ func (e *Experiment) AfterCreate(tx *gorm.DB) (err error) {
 
 func (e *Experiment) AfterUpdate(tx *gorm.DB) (err error) {
 	// Log update or perform additional actions
-	fmt.Printf("Experiment %s updated with diskSpace: %s\n", e.ExperimentName, e.DiskSpace)
+	fmt.Printf("Experiment %s updated with diskSpace: %v\n", e.ExperimentName, e.DiskSpace)
 	return nil
 }
 
@@ -185,11 +186,9 @@ func processBackupExperimentToDB(db *gorm.DB, backupDirs []string) ([]Experiment
 		NucName := ""
 		// Parse out the NucName from the fullpath
 		// Ex. /data/d1/2023_08/slave/20230815123045_bioe_run
-		parts := filepath.SplitList(dir)
-		fmt.Println("Debugging parts:")
-		fmt.Println(parts)
-		if len(parts) >= 3 {
-			NucName = parts[len(parts)-3] // Get the nuc name from the path
+		parts := strings.Split(dir, string(os.PathSeparator))
+		if len(parts) >= 2 {
+			NucName = parts[len(parts)-2] // ../master/<experiment> or ../slave/<experiment>
 		}
 		// NucName must be master or slave
 		if NucName != "master" && NucName != "slave" {
@@ -202,12 +201,19 @@ func processBackupExperimentToDB(db *gorm.DB, backupDirs []string) ([]Experiment
 		// If not found, create new entry
 		if result.Error != nil {
 			if result.Error == gorm.ErrRecordNotFound {
+				du_space, err := dirSize(dir)
+				if err != nil {
+					fmt.Printf("Error calculating disk space for %s: %v\n", dir, err)
+				}
+				diskSpace := du_space / 1024 // Convert to kB
+
 				// Create new entry
 				exp = Experiment{
 					ExperimentName: name,
 					NucName:        NucName,
 					BackupExists:   true,
 					BackupPath:     dir,
+					DiskSpace:      diskSpace,
 				}
 				db.Create(&exp)
 			} else {
@@ -222,18 +228,12 @@ func processBackupExperimentToDB(db *gorm.DB, backupDirs []string) ([]Experiment
 				exp.NucName = NucName
 
 				// Calculate disk space used by the backup directory
-				dir, err := os.Stat(dir)
-				if err == nil {
-					du_space, err := DirSize(dir.Name())
-					if err == nil {
-						exp.DiskSpace = du_space / 1024 // Convert to kB
-					} else {
-						fmt.Printf("Error calculating disk space for %s: %v\n", dir.Name(), err)
-						exp.DiskSpace = 0
-					}
+				du_space, err := dirSize(dir)
+				if err != nil {
+					fmt.Printf("Error calculating disk space for %s: %v\n", dir, err)
 				} else {
-					fmt.Printf("Error getting disk space for %s: %v\n", dir, err)
-					return nil, err
+					diskSpace := du_space / 1024 // Convert to kB
+					exp.DiskSpace = diskSpace
 				}
 
 				db.Save(&exp)
@@ -277,7 +277,7 @@ func determineExperimentsNotBackedUp(BackupExperiments []Experiment, AllExperime
 
 		if !backupMap[experimentName] {
 
-			du_space, err := DirSize(name)
+			du_space, err := dirSize(name)
 			if err != nil {
 				fmt.Printf("Error calculating disk space for %s: %v\n", name, err)
 				return nil, err
@@ -338,28 +338,6 @@ func calculateBackupStorageDiskSpaceLeft(DataDirSourcePath string) ([]BackupStor
 	return storageInfo, nil
 }
 
-func copyExperimentLogic(dataExperiment Experiment, backupStorage BackupStorageInfo) error {
-	// Determine the destination path
-	// 1. Extract the 1st 6 digits from the experiment name and form the date index YYYY_MM
-	dateIndex := fmt.Sprintf("%s_%s", dataExperiment.ExperimentName[0:4], dataExperiment.ExperimentName[4:6])
-
-	// 2. Determine if experiment is master or slave
-	subDir := "master"
-	if filepath.Ext(dataExperiment.ExperimentName) == "_slave" {
-		subDir = "slave"
-	}
-
-	// 3. Form the full destination path
-	destPath := filepath.Join(backupStorage.Path, dateIndex, subDir, dataExperiment.ExperimentName)
-
-	// 4. Perform the copy operation (omitted for brevity)
-	// This could be a recursive copy of the directory.
-	fmt.Printf("Copying %s to %s\n", dataExperiment.ExperimentName, destPath)
-
-	// Assume copy is successful
-	return nil
-}
-
 func copyExperimentToBackup(
 	experiments []Experiment,
 	storageInfo []BackupStorageInfo,
@@ -402,7 +380,14 @@ func copyExperimentToBackup(
 
 					// Determine destination path
 					dateIndex := fmt.Sprintf("%s_%s", exp.ExperimentName[0:4], exp.ExperimentName[4:6])
-					subDir := "master"
+					subDir := ""
+					parts := filepath.SplitList(exp.BackupPath)
+					if len(parts) >= 2 {
+						subDir = parts[len(parts)-2] // ../master/<experiment> or ../slave/<experiment>
+					}
+					if subDir != "master" && subDir != "slave" {
+						subDir = "unknown"
+					}
 					destPath := filepath.Join(storageInfo[storageIdx].Path, dateIndex, subDir, exp.ExperimentName)
 					fmt.Printf("Copying %s to %s\n", exp.BackupPath, destPath)
 
@@ -504,7 +489,7 @@ func recordProcessedExperimentsToDB(db *gorm.DB, processedExperiments []Experime
 	return nil
 }
 
-func DirSize(path string) (int64, error) {
+func dirSize(path string) (int64, error) {
 	var total int64
 	sizeCh := make(chan int64, 1024) // buffered channel for throughput
 	errCh := make(chan error, 1)
@@ -531,7 +516,7 @@ func DirSize(path string) (int64, error) {
 				return err
 			}
 			if !info.IsDir() {
-				sizeCh <- info.Size()
+				sizeCh <- fileDiskUsage(info)
 			}
 			return nil
 		})
@@ -549,6 +534,12 @@ func DirSize(path string) (int64, error) {
 		return 0, err
 	}
 	return total, nil
+}
+
+func fileDiskUsage(info os.FileInfo) int64 {
+	stat := info.Sys().(*syscall.Stat_t)
+	// st_blocks is 512-byte blocks, like `du` uses
+	return stat.Blocks * 512
 }
 
 func main() {
@@ -590,8 +581,6 @@ func main() {
 			exp.ExperimentName, exp.BackupExists, exp.BackupPath, exp.DiskSpace)
 	}
 
-	fmt.Println("Backup directory scan and database update complete.")
-
 	// Scan the Experiment directories in /Share/experiments
 	experimentDataDir := "/Share/experiments"
 	fmt.Println("Starting experiment directory scan...")
@@ -623,7 +612,7 @@ func main() {
 
 	fmt.Println("Backup Storage Disk Space Info:")
 	for _, info := range storageInfo {
-		fmt.Printf("Path: %s, Free: %d KB, Used: %d KB, Total: %d KB\n",
+		fmt.Printf(" -- Path: %s, Free: %d KB, Used: %d KB, Total: %d KB\n",
 			info.Path, info.FreeSpaceKB, info.UsedSpaceKB, info.TotalSpaceKB)
 	}
 
